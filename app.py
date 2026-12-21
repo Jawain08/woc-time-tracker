@@ -1868,6 +1868,27 @@ ACTIVITY_STRUCTURE = {
     "WOC Facility Maintenance":               ["WOC", "MDHHS", "BWell"],
     "WOC IT Support":                         ["WOC", "MDHHS", "BWell"],
 }
+# ── SCHOOL SITES ────────────────────────────────────────────────────────────
+# Each school the program serves gets its own activity, named
+# "<Program> (<School>)", so the school shows on the history table, both Excel
+# reports and the Sheet without adding a new Form question or column.
+#
+# TO ADD A SCHOOL: add one line below — school name, program, grant. The
+# grant must be a choice that GRANT_TO_CODE knows (NOFA, JJ, Tri-Cap, CARP,
+# MDHHS, BWell, WOC). The activity appears in every dropdown automatically and
+# the grant is locked, so staff can't bill it to the wrong code.
+#
+# ⚠️ Don't rename a school once people have logged time to it: old entries
+# keep the old name, and the edit screen will ask them to re-pick the activity.
+# To retire a school, delete its line — past entries still count normally.
+SCHOOL_PROGRAMS = [
+    # (school,              program,  grant)
+    ("Bridgeport HS",        "Botvin", "NOFA"),
+    ("Saginaw Middle",       "Botvin", "NOFA"),
+    ("Saginaw United HS",    "PFL",    "NOFA"),   # PFL = Prime For Life
+]
+for _school, _program, _grant in SCHOOL_PROGRAMS:
+    ACTIVITY_STRUCTURE[f"{_program} ({_school})"] = [_grant]
 # Maps every possible grant/program choice to its official funding code
 GRANT_TO_CODE = {
     "NOFA":        "NOFA",
