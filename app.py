@@ -87,7 +87,6 @@ st.markdown("""
 .badge-NOFA   { background:#DBEAFE; color:#1D4ED8; }
 .badge-CARP   { background:#DCFCE7; color:#15803D; }
 .badge-WOC    { background:#FEF3C7; color:#B45309; }
-.badge-JJ     { background:#F3E8FF; color:#7E22CE; }
 .badge-TRICAP { background:#FFE4E6; color:#BE123C; }
 .badge-MDHHS  { background:#E0F2FE; color:#0369A1; }
 .badge-BWELL  { background:#CCFBF1; color:#0F766E; }
@@ -254,7 +253,6 @@ CODE_COLORS = {
     "NOFA":   "NOFA",
     "CARP":   "CARP",
     "WOC":    "WOC",
-    "JJ":     "JJ",
     "TRICAP": "TRICAP",
     "MDHHS":  "MDHHS",
     "BWELL":  "BWELL",
@@ -297,7 +295,7 @@ def safe_minutes(value):
 # 🩹 SICK TIME DETECTION
 # ---------------------------------------------------------------------------
 # The Google Form has no dedicated "entry type" field, and the Code column
-# holds the GRANT (CARP, NOFA, JJ...), not the activity. Sick entries are
+# holds the GRANT (CARP, NOFA, WOC...), not the activity. Sick entries are
 # identifiable because build_entry_fields() writes the Activity as
 # "Sick - <Grant>" (e.g. "Sick - CARP"). Description is checked as a
 # belt-and-braces fallback in case a row was hand-edited in the Sheet.
@@ -967,16 +965,21 @@ def _make_styles():
         "subtotal": subtotal,
         "sickfill": sickfill,
     }
-# ── SICK TIME LAYOUT CONSTANTS ───────────────────────────────────────────────
-# Sick time BILLS TO THE GRANT, so sick hours stay inside their grant column
-# (CARP, NOFA, etc.) exactly as they always have. Column N is a MEMO breakout
-# that re-states the sick portion so the President can see it at a glance. It
-# is deliberately EXCLUDED from the Grant Columns Total and the Balance Check
-# so nothing is ever double-counted, and it is only created when the period
-# actually contains sick hours — periods with none look identical to before.
-SICK_COL       = 14   # column N — sick hours (numeric, sums)
-SICK_GRANT_COL = 15   # column O — which grant those sick hours billed to (text)
-LAST_GRANT_COL = 13   # column M (BWell) — last real grant column
+# Only active grants are available for new entries. Keep the original column
+# order for historical exports without reassigning hours to another grant.
+ACTIVE_GRANT_HEADERS = ("NOFA", "WOC", "TRICAP", "CARP", "MDHHS", "BWell")
+RETIRED_CODES = {"JJ": 2}  # original zero-based position among grant headers
+
+def report_grants(period_data):
+    headers = list(ACTIVE_GRANT_HEADERS)
+    if "Code" in period_data:
+        codes = period_data["Code"].astype(str).str.strip().str.upper()
+        for code, position in RETIRED_CODES.items():
+            if codes.eq(code).any():
+                headers.insert(position, code)
+    columns = {label.upper(): col for col, label in enumerate(headers, 7)}
+    columns["BEWELL"] = columns["BWELL"]
+    return headers, columns
 
 # ── MANAGER / SUPERVISOR NAME ON THE OFFICIAL TIMESHEET ────────────────────
 # Everyone defaults to Evelyn McGovern. The people listed in the override map
@@ -1038,7 +1041,7 @@ def build_timesheet_bytes(instr, p_start, p_end, period_data_json, today_str):
        instead of a separately computed number, guaranteeing agreement.
 
     SICK TIME (v3):
-    7. Sick / paid-leave hours are broken out into a memo column (N) plus a
+    7. Sick / paid-leave hours are broken out into a memo column plus a
        summary block, so the President can see them on the timesheet instead
        of only on the Additional Hours Report. Sick hours REMAIN in their
        grant column because sick time bills to the grant; the memo column is
@@ -1077,7 +1080,11 @@ def build_timesheet_bytes(instr, p_start, p_end, period_data_json, today_str):
         period_data["_sick"] = False
         sick_total = 0.0
     has_sick    = sick_total > 0.009
-    last_col    = SICK_GRANT_COL if has_sick else LAST_GRANT_COL
+    grant_headers, code_col_map = report_grants(period_data)
+    last_grant_col = max(code_col_map.values())
+    sick_col = last_grant_col + 1
+    sick_grant_col = sick_col + 1
+    last_col = sick_grant_col if has_sick else last_grant_col
     # Period-wide sick totals per grant code, for the footer summary.
     period_sick_by_grant = {}
     if has_sick:
@@ -1107,8 +1114,7 @@ def build_timesheet_bytes(instr, p_start, p_end, period_data_json, today_str):
     ws["E5"] = f"Period End Date:  {p_end.strftime('%m/%d/%Y')}";   ws["E5"].font = S["bold"]
     # Grant code columns — plus the Sick memo column when the period needs it.
     # Row 7 reads "Memo Only" above the Sick column so nobody mistakes it for
-    # an eighth grant; row 9 is the working header the daily cells sit under.
-    grant_headers = ["NOFA", "WOC", "JJ", "TRICAP", "CARP", "MDHHS", "BWell"]
+    # another grant. Row 9 labels the daily entries.
     for col_idx, text in enumerate(
             ["", "", "", "", "", "Total Hours"] + grant_headers
             + (["Memo Only"] if has_sick else []), 1):
@@ -1120,8 +1126,8 @@ def build_timesheet_bytes(instr, p_start, p_end, period_data_json, today_str):
                 c.fill = S["sickfill"]
     if has_sick:
         # "Memo Only" spans BOTH memo columns so the banner reads correctly.
-        ws.merge_cells(start_row=7, start_column=SICK_COL, end_row=7, end_column=SICK_GRANT_COL)
-        ws.cell(row=7, column=SICK_GRANT_COL).fill = S["sickfill"]
+        ws.merge_cells(start_row=7, start_column=sick_col, end_row=7, end_column=sick_grant_col)
+        ws.cell(row=7, column=sick_grant_col).fill = S["sickfill"]
     for col_idx, text in enumerate(
             ["", "Day", "Date", "Time In", "Time Out", "Hours Worked"] + grant_headers
             + (["Sick", "Sick Grant"] if has_sick else []), 1):
@@ -1131,8 +1137,6 @@ def build_timesheet_bytes(instr, p_start, p_end, period_data_json, today_str):
             c.alignment = Alignment(horizontal="center")
             if text in ("Sick", "Sick Grant"):
                 c.fill = S["sickfill"]
-    code_col_map   = {"NOFA": 7, "WOC": 8, "JJ": 9, "TRICAP": 10, "CARP": 11, "MDHHS": 12, "BWELL": 13,
-                      "BEWELL": 13}   # legacy alias for BWell
     days_in_period = max(1, (p_end - p_start).days + 1)
     date_list      = [p_start + datetime.timedelta(days=x) for x in range(days_in_period)]
     r = 10
@@ -1153,7 +1157,7 @@ def build_timesheet_bytes(instr, p_start, p_end, period_data_json, today_str):
             ws.cell(row=r, column=6, value=round(float(day_logs['Hours'].sum()), 2)).font = S["regular"]
 
             for c_idx in range(7, last_col + 1):
-                if c_idx == SICK_GRANT_COL:
+                if c_idx == sick_grant_col:
                     continue          # text column — a 0 here would read as an error
                 c = ws.cell(row=r, column=c_idx, value=0)
                 c.font = S["regular"]; c.fill = S["shaded"]; c.border = S["thin"]
@@ -1173,8 +1177,8 @@ def build_timesheet_bytes(instr, p_start, p_end, period_data_json, today_str):
                     # so this is a per-code tally, not a single label.
                     _sk = code if code else "(blank)"
                     day_sick_by_grant[_sk] = round(day_sick_by_grant.get(_sk, 0.0) + hw, 2)
-                    prev_sick = ws.cell(row=r, column=SICK_COL).value or 0.0
-                    sc = ws.cell(row=r, column=SICK_COL,
+                    prev_sick = ws.cell(row=r, column=sick_col).value or 0.0
+                    sc = ws.cell(row=r, column=sick_col,
                                   value=round(float(prev_sick) + hw, 2))
                     sc.font = S["sick"]; sc.border = S["thin"]; sc.fill = S["sickfill"]
                 if code in code_col_map:
@@ -1191,13 +1195,13 @@ def build_timesheet_bytes(instr, p_start, p_end, period_data_json, today_str):
                     unmapped_codes.add(code if code else "(blank)")
             if day_sick > 0.009:
                 _glabel = _fmt_sick_grants(day_sick_by_grant)
-                gc = ws.cell(row=r, column=SICK_GRANT_COL, value=_glabel)
+                gc = ws.cell(row=r, column=sick_grant_col, value=_glabel)
                 gc.font = S["sick"]; gc.border = S["thin"]; gc.fill = S["sickfill"]
                 gc.alignment = Alignment(horizontal="center")
                 sick_days.append(f"{d.strftime('%m/%d')} {_glabel} ({day_sick:.2f})")
         else:
             for c_idx in range(4, last_col + 1):
-                if c_idx == SICK_GRANT_COL:
+                if c_idx == sick_grant_col:
                     continue          # text column — leave blank, not 0
                 c = ws.cell(row=r, column=c_idx, value=0)
                 c.font = S["regular"]; c.fill = S["shaded"]; c.border = S["thin"]
@@ -1211,7 +1215,7 @@ def build_timesheet_bytes(instr, p_start, p_end, period_data_json, today_str):
     ws.cell(row=subtotal_row, column=4).fill = S["subtotal"]
     ws.cell(row=subtotal_row, column=5).fill = S["subtotal"]
     for c_idx in range(6, last_col + 1):
-        if c_idx == SICK_GRANT_COL:
+        if c_idx == sick_grant_col:
             # Text column — SUM would print a meaningless 0. Show the
             # period-wide split instead, e.g. "CARP 9.00" or
             # "CARP 5.50 / TRICAP 3.50".
@@ -1229,11 +1233,11 @@ def build_timesheet_bytes(instr, p_start, p_end, period_data_json, today_str):
         cell.number_format = "0.00"
     r += 1
     # ── BALANCE / VALIDATION CHECK ROW ──────────────────────────────────────
-    # Verifies inside Excel itself that grant columns (G:M) sum to the Hours
+    # Verifies inside Excel itself that grant columns sum to the Hours
     # Worked column (F). If anyone edits the file later, the check stays live.
-    # The Sick memo column (N) is EXCLUDED on purpose — those hours are
+    # The Sick memo column is EXCLUDED on purpose — those hours are
     # already counted inside a grant column, so including it would double-count.
-    bal_last  = get_column_letter(LAST_GRANT_COL)
+    bal_last  = get_column_letter(last_grant_col)
     check_row = r
     ws.cell(row=check_row, column=2, value="Grant Columns Total:").font = S["bold"]
     gtot = ws.cell(row=check_row, column=3,
@@ -1293,7 +1297,7 @@ def build_timesheet_bytes(instr, p_start, p_end, period_data_json, today_str):
     # This is the President's line: total hours, how much of it was leave,
     # how much was actually worked, and exactly which days.
     if has_sick:
-        sl = get_column_letter(SICK_COL)
+        sl = get_column_letter(sick_col)
         ws.cell(row=r, column=2, value=" of which Sick / Paid Leave:").font = S["sick"]
         sick_cell = ws.cell(row=r, column=3, value=f"={sl}{subtotal_row}")
         sick_cell.font = S["sick"]; sick_cell.number_format = "0.00"
@@ -1373,11 +1377,11 @@ def build_timesheet_bytes(instr, p_start, p_end, period_data_json, today_str):
             if _c.value:
                 _c.alignment = Alignment(horizontal="center", wrap_text=True)
     if has_sick:
-        ws.column_dimensions[get_column_letter(SICK_COL)].width = 10
+        ws.column_dimensions[get_column_letter(sick_col)].width = 10
         # "CARP 2.00 / TRICAP 2.00" wraps to two lines rather than widening.
-        ws.column_dimensions[get_column_letter(SICK_GRANT_COL)].width = 14
+        ws.column_dimensions[get_column_letter(sick_grant_col)].width = 14
         for _rr in range(9, subtotal_row + 1):
-            _c = ws.cell(row=_rr, column=SICK_GRANT_COL)
+            _c = ws.cell(row=_rr, column=sick_grant_col)
             if _c.value:
                 _c.alignment = Alignment(horizontal="center", wrap_text=True)
     buf = io.BytesIO()
@@ -1856,15 +1860,13 @@ ACTIVITY_STRUCTURE = {
     "Botvin Life Skills Training":            ["NOFA"],
     "Botvin/Tricap":                          ["Tri-Cap"],
     "Carp / MHEF":                            ["CARP"],
-    "Events":                                 ["NOFA", "WOC", "JJ", "Tri-Cap", "CARP", "MDHHS", "BWell"],
+    "Events":                                 ["NOFA", "WOC", "Tri-Cap", "CARP", "MDHHS", "BWell"],
     "Office Admin":                           ["NOFA", "CARP", "MDHHS", "BWell"],
     "PFL (Training/Data Entry)":              ["NOFA"],
-    "PFL Instructor Training (Juvenile)":     ["JJ"],
     "PFL Instructor Training (Tri-Cap)":      ["Tri-Cap"],
-    "Pathway To Purpose":                     ["JJ"],
     "Prevention Team Meeting":                ["NOFA"],
-    "Sick":                                   ["NOFA", "CARP", "JJ", "MDHHS", "BWell"],
-    "Training":                               ["NOFA", "Botvin", "PFL", "CARP", "JJ", "MDHHS", "BWell"],
+    "Sick":                                   ["NOFA", "CARP", "MDHHS", "BWell"],
+    "Training":                               ["NOFA", "Botvin", "PFL", "CARP", "MDHHS", "BWell"],
     "WOC Facility Maintenance":               ["WOC", "MDHHS", "BWell"],
     "WOC IT Support":                         ["WOC", "MDHHS", "BWell"],
 }
@@ -1874,7 +1876,7 @@ ACTIVITY_STRUCTURE = {
 # reports and the Sheet without adding a new Form question or column.
 #
 # TO ADD A SCHOOL: add one line below — school name, program, grant. The
-# grant must be a choice that GRANT_TO_CODE knows (NOFA, JJ, Tri-Cap, CARP,
+# grant must be a choice that GRANT_TO_CODE knows (NOFA, Tri-Cap, CARP,
 # MDHHS, BWell, WOC). The activity appears in every dropdown automatically and
 # the grant is locked, so staff can't bill it to the wrong code.
 #
@@ -1894,7 +1896,6 @@ GRANT_TO_CODE = {
     "NOFA":        "NOFA",
     "HF or CARP":  "CARP",   # legacy alias — kept so older saved values still map correctly
     "CARP":        "CARP",
-    "JJ":          "JJ",
     "MDHHS":       "MDHHS",
     "BWell":       "BWELL",
     "BeWell":      "BWELL",  # legacy alias — BeWell was renamed BWell
@@ -1903,32 +1904,17 @@ GRANT_TO_CODE = {
     "Tri-Cap":     "TRICAP",
     "WOC":         "WOC",
 }
-# 🛠️ VALID_TIMESHEET_CODES: the codes that have a dedicated grant column on
-# the Excel timesheet. Used by the on-screen validation check in Section 17.
-VALID_TIMESHEET_CODES = {"NOFA", "WOC", "JJ", "TRICAP", "CARP", "MDHHS", "BWELL", "BEWELL"}
 def build_entry_fields(activity, grant):
-    """Compose the Activity string, Code, Category, and Description for a log entry.
-
-    Hardened against KeyError crashes:
-    - If the grant value is stale (left over from a previously selected
-      activity), snap to the activity's first valid grant option.
-    - If the grant somehow isn't in GRANT_TO_CODE, fall back to the
-      uppercased grant name. If that's a real timesheet code (like CARP)
-      it bills correctly; if not, the validation checks flag it instead
-      of the app crashing mid-save.
-
-    NOTE: "Sick" is a multi-grant activity, so the Activity string it produces
-    is always "Sick - <Grant>" (e.g. "Sick - CARP"). is_sick_entry() relies on
-    that "Sick" prefix to break sick time out on the Excel timesheet — do not
-    rename the activity without updating that helper."""
-    grants = ACTIVITY_STRUCTURE[activity]
-    if grant not in grants:
-        grant = grants[0]
+    """Reject stale selections instead of charging a different grant."""
+    grants = ACTIVITY_STRUCTURE.get(activity, ())
+    if grant not in grants or grant not in GRANT_TO_CODE:
+        st.error("That activity or grant is no longer available. Please select again.")
+        st.stop()
     if len(grants) == 1:
         activity_label = activity                             # e.g. "Prevention Team Meeting"
     else:
         activity_label = f"{activity} - {grant}"       # e.g. "Sick - MDHHS", "Training - Botvin"
-    code = GRANT_TO_CODE.get(grant, str(grant).strip().upper())
+    code = GRANT_TO_CODE[grant]
     return {
         "activity":    activity_label,
         "code":        code,
@@ -2151,6 +2137,8 @@ if total_database_records > 0:
                 if not ed_ts or ed_ts.lower() == "nan":
                     st.info("This entry has no Sheet timestamp, so it can't be edited "
                             "here. Use the correction request below instead.")
+                elif str(ed_row.get("Code", "")).strip().upper() in RETIRED_CODES:
+                    st.info("This grant is no longer active. Please request a correction below.")
                 elif not entry_is_editable(ed_date0, TODAY, ANCHOR_DATE):
                     st.info("🔒 This entry's pay period has closed, so it is locked. "
                             "Use the correction request below and the payroll admin "
@@ -2384,7 +2372,8 @@ if total_database_records > 0:
         if "Code" in current_period_df.columns and "Hours" in current_period_df.columns:
             _hours_num  = pd.to_numeric(current_period_df["Hours"], errors="coerce").fillna(0.0)
             _codes_up   = current_period_df["Code"].astype(str).str.strip().str.upper()
-            mapped_total   = round(float(_hours_num[_codes_up.isin(VALID_TIMESHEET_CODES)].sum()), 2)
+            report_codes = report_grants(current_period_df)[1].keys()
+            mapped_total   = round(float(_hours_num[_codes_up.isin(report_codes)].sum()), 2)
             overall_total  = round(float(_hours_num.sum()), 2)
             check_diff     = round(overall_total - mapped_total, 2)
             # 🩹 SICK TIME NOTE — same detection the Excel builder uses, so the
@@ -2400,7 +2389,7 @@ if total_database_records > 0:
             else:
                 sick_note = ""
             if abs(check_diff) >= 0.01:
-                bad_codes = sorted(set(_codes_up[~_codes_up.isin(VALID_TIMESHEET_CODES)].tolist()))
+                bad_codes = sorted(set(_codes_up[~_codes_up.isin(report_codes)].tolist()))
                 st.error(
                     f"⚠️ **Validation Check Failed:** {check_diff:.2f} hrs this period are logged "
                     f"under unrecognized grant code(s) — {', '.join(bad_codes) if bad_codes else 'unknown'} — "
