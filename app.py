@@ -1,5 +1,7 @@
 import streamlit as st
 import pandas as pd
+import re
+import threading
 import io
 import datetime
 import zoneinfo
@@ -411,6 +413,10 @@ def apply_edit_log(df):
             history.drop(columns=drop_cols, errors="ignore"))
 @st.cache_data(ttl=60)
 def fetch_timesheets_raw():
+    return _read_timesheets()
+
+
+def _read_timesheets(strict=False):
     try:
         raw = _fetch_csv_with_retry(_csv_url(TIMESHEETS_GID))
         rules = {
@@ -427,6 +433,9 @@ def fetch_timesheets_raw():
             "Hours":           ["hours"],
         }
         df, mapped = map_columns(raw, rules)
+        required = {"Timestamp", "Date", "Instructor Name", "Description", "Time In", "Time Out"}
+        if strict and (raw.empty or not mapped or not required.issubset(df.columns)):
+            raise ValueError("Could not verify timesheet columns")
         if not mapped:
             if len(raw.columns) >= 11:
                 df = raw.copy()
@@ -457,6 +466,8 @@ def fetch_timesheets_raw():
             df["Minutes"] = pd.to_numeric(df["Minutes"], errors="coerce").fillna(0).astype(int)
         return df
     except Exception as e:
+        if strict:
+            raise
         st.error(f"🛑 Timesheet Database Connection Error (after retries): {e}")
         return pd.DataFrame(columns=["Timestamp","Date","Instructor Name","Time In",
                                    "Time Out","Activity","Code","Category",
@@ -490,8 +501,111 @@ def fetch_tour_viewers():
     """Everyone who has already finished or skipped a tutorial."""
     return split_notice_rows(fetch_timesheets_raw())[1]
 def fetch_timesheets():
-    """Current entries only — edited-away and deleted rows are hidden."""
-    return apply_edit_log(split_notice_rows(fetch_timesheets_raw())[0])[0]
+    """Keep the source audit log intact. Count identical timestamped copies once."""
+    return _active_rows(fetch_timesheets_raw())
+
+
+def _active_rows(raw):
+    rows = split_notice_rows(raw)[0]
+    fields = ["Timestamp", "Instructor Name", "Date", "Time In", "Time Out",
+              "Activity", "Code", "Category", "Description", "Minutes", "Hours"]
+    if not rows.empty and set(fields).issubset(rows.columns):
+        stamped = rows["Timestamp"].fillna("").astype(str).str.strip().ne("")
+        repeated = stamped & rows.duplicated(subset=fields, keep="first")
+        copies = rows.duplicated(fields, keep=False)
+        rows = rows.loc[~repeated].copy()
+        rows["_repeat_copy"] = (stamped.loc[rows.index] &
+                                copies.loc[rows.index])
+    return apply_edit_log(rows)[0]
+
+
+def _span(start, end):
+    def minutes(value):
+        for fmt in ("%I:%M %p", "%H:%M", "%H:%M:%S"):
+            try:
+                t = datetime.datetime.strptime(str(value).strip(), fmt)
+                return t.hour * 60 + t.minute
+            except ValueError:
+                continue
+        raise ValueError("Unrecognized clock time")
+    a, b = minutes(start), minutes(end)
+    if a >= b:
+        raise ValueError("Invalid time range")
+    return a, b
+
+
+def export_ready(frame):
+    """Called for both staff and admin before either workbook is built."""
+    if "_repeat_copy" in frame and frame["_repeat_copy"].any():
+        st.warning("Identical timestamped copies were counted once. Confirm the entries before payroll.")
+    for day, block in frame.groupby("ParsedDate"):
+        try:
+            spans = sorted(_span(a, b) for a, b in zip(block["Time In"], block["Time Out"]))
+        except (KeyError, ValueError):
+            st.error(f"Download paused: review clock times for {day}.")
+            return False
+        if any(left[1] > right[0] for left, right in zip(spans, spans[1:])):
+            st.error(f"Download paused: duplicate or overlapping time on {day}. Correct the entries first.")
+            return False
+    return True
+
+
+@st.cache_resource
+def _write_gate():
+    # Shared across sessions in this Streamlit process. Google Forms itself
+    # has no uniqueness constraint, so reports also check the stored rows.
+    return threading.Lock(), {}
+
+
+def _guarded_log(data):
+    person = str(data["entry.1822017875"]).strip().casefold()
+    day = data["entry.1205527392"]
+    marker = re.search(EDIT_MARKER_RE, str(data["entry.693720626"]))
+    target = marker.group(2).strip() if marker else None
+    delete = marker and marker.group(1) == "DELETES"
+    span = None if delete else _span(data["entry.1148008178"], data["entry.1036423098"])
+    lock, pending = _write_gate()
+    # Serialize only the reservation, not network calls for unrelated users.
+    with lock:
+        now = time.monotonic()
+        for key in list(pending):
+            if pending[key] <= now:
+                del pending[key]
+        for who, date, interval, original in pending:
+            if who != person:
+                continue
+            if ((target and original == target) or
+                    (date == day and span and interval and
+                     span[0] < interval[1] and interval[0] < span[1])):
+                return False, "A matching save is pending. Check history before submitting again."
+        key = (person, day, span, target)
+        pending[key] = float("inf")
+    sent = False
+    try:
+        # Bypass the normal 60-second dashboard cache on writes.
+        active = _active_rows(_read_timesheets(strict=True))
+        mine = active[active["Instructor Name"].astype(str).str.strip().str.casefold() == person]
+        if target:
+            hit = mine["Timestamp"].astype(str).str.strip() == target
+            if hit.sum() != 1:
+                return False, "The original entry changed or is ambiguous. Refresh your history."
+            mine = mine.loc[~hit]
+        if span:
+            dates = pd.to_datetime(mine["Date"], errors="coerce").dt.strftime("%Y-%m-%d")
+            for _, row in mine.loc[dates == day].iterrows():
+                a, b = _span(row["Time In"], row["Time Out"])
+                if span[0] < b and a < span[1]:
+                    return False, "This time overlaps an existing entry. Refresh your history."
+        sent = True
+        return _send_log(data)
+    finally:
+        with lock:
+            if sent:
+                # Even a timeout may mean the form accepted the entry.
+                pending[key] = time.monotonic() + 180
+            else:
+                pending.pop(key, None)
+
 def fetch_edit_history():
     """The original rows that staff later edited or deleted (audit trail)."""
     return apply_edit_log(split_notice_rows(fetch_timesheets_raw())[0])[1]
@@ -531,13 +645,25 @@ def post_log_row(entry_date, name, time_in, time_out, activity, code,
         "entry.2039394575": minutes,
         "entry.1380701779": hours,
     }
+    if activity == "(app notice)":
+        return _send_log(form_data)
+    try:
+        return _guarded_log(form_data)
+    except Exception:
+        return False, "Could not verify the latest entries. Refresh your history before trying again."
+
+
+def _send_log(form_data):
     try:
         res = requests.post(LOG_ENTRY_FORM_URL, data=form_data, timeout=10)
         if res.ok:
             return True, ""
-        return False, f"Form returned HTTP {res.status_code}"
-    except Exception as e:
-        return False, str(e)
+        return False, f"Form returned HTTP {res.status_code}. Check history before retrying."
+    except requests.RequestException:
+        return False, "Save status unknown. Check history before trying again."
+    finally:
+        clear_timesheet_cache()
+
 @st.cache_data(ttl=60)
 def fetch_accounts():
     try:
@@ -1249,7 +1375,7 @@ def build_timesheet_bytes(instr, p_start, p_end, period_data_json, today_str):
         row=check_row, column=6,
         value=(
             f'=IF(ABS(F{subtotal_row}-SUM(G{subtotal_row}:{bal_last}{subtotal_row}))<0.02,'
-            f'"BALANCED - OK",'
+            f'"GRANT TOTALS MATCH",'
             f'"MISMATCH: "&TEXT(F{subtotal_row}-SUM(G{subtotal_row}:{bal_last}{subtotal_row}),"0.00")&" hrs unaccounted")'
         )
     )
@@ -1266,6 +1392,17 @@ def build_timesheet_bytes(instr, p_start, p_end, period_data_json, today_str):
         note.font = Font(name="Calibri", size=9, italic=True, color="B45309")
         note.alignment = Alignment(wrap_text=True, vertical="top", horizontal="left")
         ws.row_dimensions[r].height = 26
+        r += 1
+    if "_repeat_copy" in period_data and period_data["_repeat_copy"].any():
+        flagged = period_data.loc[period_data["_repeat_copy"], "ParsedDate"]
+        days = ", ".join(sorted(set(flagged.astype(str))))
+        ws.merge_cells(start_row=r, start_column=2, end_row=r, end_column=last_col)
+        review = ws.cell(row=r, column=2, value=(
+            f"PAYROLL REVIEW: Identical timestamped copies counted once on {days}. "
+            "Verify against the original log before approval."))
+        review.font = Font(name="Calibri", size=10, bold=True, color="B45309")
+        review.alignment = Alignment(wrap_text=True, vertical="top")
+        ws.row_dimensions[r].height = 40
         r += 1
     # ── UNMAPPED-CODE WARNING ROW (only appears when needed) ────────────────
     if unmapped_hours > 0.009:
@@ -2007,32 +2144,18 @@ if add_btn:
             duration_minutes = int((end_time_dt - start_time_dt).total_seconds() / 60)
             duration_hours   = round(duration_minutes / 60, 2)
             entry_fields     = build_entry_fields(activity_selected, grant_selected)
-            form_data = {
-                "entry.1205527392": entry_date.strftime("%Y-%m-%d"),
-                "entry.1822017875": instructor_input.strip(),
-                "entry.1148008178": time_in_str,
-                "entry.1036423098": time_out_str,
-                "entry.1565734482": entry_fields['activity'],
-                "entry.1863736208": entry_fields['code'],
-                "entry.835834590":  entry_fields['category'],
-                "entry.693720626":  entry_fields['description'],
-                "entry.2039394575": duration_minutes,
-                "entry.1380701779": duration_hours,
-            }
-
-            with st.spinner("Encrypting and saving your entry to the cloud..."):
-                try:
-                    response = requests.post(LOG_ENTRY_FORM_URL, data=form_data, timeout=10)
-                    if response.ok or response.status_code == 200:
-                        # Setup the toast message in session state and trigger a refresh
-                        st.session_state["toast_message"] = f"Entry saved! {entry_fields['activity']} — {hours_to_hhmm(duration_hours)} logged."
-                        clear_timesheet_cache()
-                        time.sleep(1)
-                        st.rerun()
-                    else:
-                        st.error(f"Submission Error (Code {response.status_code}): Verify Google Form Settings.")
-                except Exception as e:
-                    st.error(f"Network Connection Error: {e}")
+            with st.spinner("Checking the latest entries and saving..."):
+                ok, error = post_log_row(
+                    entry_date, instructor_input, time_in_str, time_out_str,
+                    entry_fields["activity"], entry_fields["code"],
+                    entry_fields["category"], entry_fields["description"],
+                    duration_minutes, duration_hours)
+                if ok:
+                    st.session_state["toast_message"] = f"Entry saved! {entry_fields['activity']} — {hours_to_hhmm(duration_hours)} logged."
+                    time.sleep(1)
+                    st.rerun()
+                else:
+                    st.error(error)
 # =============================================================================
 # SECTION 16: HISTORY REVIEW & COLOR-CODED TABLE
 # =============================================================================
@@ -2369,62 +2492,63 @@ if total_database_records > 0:
         #
         # 🩹 It also reports sick / paid leave up front, so staff know what the
         # President will see in the Sick memo column before they download.
-        if "Code" in current_period_df.columns and "Hours" in current_period_df.columns:
-            _hours_num  = pd.to_numeric(current_period_df["Hours"], errors="coerce").fillna(0.0)
-            _codes_up   = current_period_df["Code"].astype(str).str.strip().str.upper()
-            report_codes = report_grants(current_period_df)[1].keys()
-            mapped_total   = round(float(_hours_num[_codes_up.isin(report_codes)].sum()), 2)
-            overall_total  = round(float(_hours_num.sum()), 2)
-            check_diff     = round(overall_total - mapped_total, 2)
-            # 🩹 SICK TIME NOTE — same detection the Excel builder uses, so the
-            # number on screen always matches the number in the file.
-            _sick_mask = current_period_df.apply(is_sick_entry, axis=1)
-            sick_hours = round(float(_hours_num[_sick_mask].sum()), 2)
-            if sick_hours > 0.009:
-                sick_note = (
-                    f" Includes {sick_hours:.2f} hrs sick / paid leave "
-                    f"({hours_to_hhmm(sick_hours)}), which stays billed to its grant column "
-                    f"and is also broken out in the **Sick** memo column on the timesheet."
+        if export_ready(current_period_df):
+            if "Code" in current_period_df.columns and "Hours" in current_period_df.columns:
+                _hours_num  = pd.to_numeric(current_period_df["Hours"], errors="coerce").fillna(0.0)
+                _codes_up   = current_period_df["Code"].astype(str).str.strip().str.upper()
+                report_codes = report_grants(current_period_df)[1].keys()
+                mapped_total   = round(float(_hours_num[_codes_up.isin(report_codes)].sum()), 2)
+                overall_total  = round(float(_hours_num.sum()), 2)
+                check_diff     = round(overall_total - mapped_total, 2)
+                # 🩹 SICK TIME NOTE — same detection the Excel builder uses, so the
+                # number on screen always matches the number in the file.
+                _sick_mask = current_period_df.apply(is_sick_entry, axis=1)
+                sick_hours = round(float(_hours_num[_sick_mask].sum()), 2)
+                if sick_hours > 0.009:
+                    sick_note = (
+                        f" Includes {sick_hours:.2f} hrs sick / paid leave "
+                        f"({hours_to_hhmm(sick_hours)}), which stays billed to its grant column "
+                        f"and is also broken out in the **Sick** memo column on the timesheet."
+                    )
+                else:
+                    sick_note = ""
+                if abs(check_diff) >= 0.01:
+                    bad_codes = sorted(set(_codes_up[~_codes_up.isin(report_codes)].tolist()))
+                    st.error(
+                        f"⚠️ **Validation Check Failed:** {check_diff:.2f} hrs this period are logged "
+                        f"under unrecognized grant code(s) — {', '.join(bad_codes) if bad_codes else 'unknown'} — "
+                        f"and will NOT appear in any grant column on the Excel timesheet. "
+                        f"The file will include a warning row and its built-in Balance Check will flag the gap. "
+                        f"Fix these entries in the Google Sheet to fully balance.{sick_note}"
+                    )
+                else:
+                    st.success(
+                        f"✅ **Validation Check Passed:** Grant column totals ({mapped_total:.2f} hrs) "
+                        f"match the period total ({overall_total:.2f} hrs / {hours_to_hhmm(overall_total)}). "
+                        f"The Excel file also contains a live Column Subtotals row and Balance Check cell."
+                        f"{sick_note}"
+                    )
+            col_dl1, col_dl2 = st.columns(2)
+            safe_name = instructor_input.replace(" ", "_")
+            # Serialise period data for cache key (orient="records" handles dataframe rows cleanly)
+            period_json = current_period_df.to_json(orient="records", date_format="iso")
+            today_str   = TODAY.strftime("%m/%d/%Y")
+            with col_dl1:
+                ts_bytes = build_timesheet_bytes(instructor_input, pay_period_start, pay_period_end, period_json, today_str)
+                st.download_button(
+                    label="📥 Download Timesheet (.xlsx)",
+                    data=ts_bytes,
+                    file_name=f"{safe_name}_Official_Timesheet_{pay_period_start}_to_{pay_period_end}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
                 )
-            else:
-                sick_note = ""
-            if abs(check_diff) >= 0.01:
-                bad_codes = sorted(set(_codes_up[~_codes_up.isin(report_codes)].tolist()))
-                st.error(
-                    f"⚠️ **Validation Check Failed:** {check_diff:.2f} hrs this period are logged "
-                    f"under unrecognized grant code(s) — {', '.join(bad_codes) if bad_codes else 'unknown'} — "
-                    f"and will NOT appear in any grant column on the Excel timesheet. "
-                    f"The file will include a warning row and its built-in Balance Check will flag the gap. "
-                    f"Fix these entries in the Google Sheet to fully balance.{sick_note}"
+            with col_dl2:
+                add_bytes = build_additional_bytes(instructor_input, pay_period_start, pay_period_end, period_json)
+                st.download_button(
+                    label="📥 Download Additional Hours Report (.xlsx)",
+                    data=add_bytes,
+                    file_name=f"{safe_name}_Additional_Hours_{pay_period_start}_to_{pay_period_end}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
                 )
-            else:
-                st.success(
-                    f"✅ **Validation Check Passed:** Grant column totals ({mapped_total:.2f} hrs) "
-                    f"match the period total ({overall_total:.2f} hrs / {hours_to_hhmm(overall_total)}). "
-                    f"The Excel file also contains a live Column Subtotals row and Balance Check cell."
-                    f"{sick_note}"
-                )
-        col_dl1, col_dl2 = st.columns(2)
-        safe_name = instructor_input.replace(" ", "_")
-        # Serialise period data for cache key (orient="records" handles dataframe rows cleanly)
-        period_json = current_period_df.to_json(orient="records", date_format="iso")
-        today_str   = TODAY.strftime("%m/%d/%Y")
-        with col_dl1:
-            ts_bytes = build_timesheet_bytes(instructor_input, pay_period_start, pay_period_end, period_json, today_str)
-            st.download_button(
-                label="📥 Download Timesheet (.xlsx)",
-                data=ts_bytes,
-                file_name=f"{safe_name}_Official_Timesheet_{pay_period_start}_to_{pay_period_end}.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-            )
-        with col_dl2:
-            add_bytes = build_additional_bytes(instructor_input, pay_period_start, pay_period_end, period_json)
-            st.download_button(
-                label="📥 Download Additional Hours Report (.xlsx)",
-                data=add_bytes,
-                file_name=f"{safe_name}_Additional_Hours_{pay_period_start}_to_{pay_period_end}.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-            )
     else:
         st.warning(
             f"ℹ️ **{total_database_records} total entries** found for your profile, but "
@@ -2681,26 +2805,27 @@ if is_admin and not all_instructors_df.empty:
                         unsafe_allow_html=True
                     )
             # Let admin download this one person's timesheet + additional report
-            _pj = person_df.to_json(orient="records", date_format="iso")
-            _safe = picked.replace(" ", "_")
-            dcol1, dcol2 = st.columns(2)
-            with dcol1:
-                st.download_button(
-                    "📥 Download This Instructor's Timesheet (.xlsx)",
-                    data=build_timesheet_bytes(picked, pay_period_start, pay_period_end,
-                                               _pj, TODAY.strftime("%m/%d/%Y")),
-                    file_name=f"{_safe}_Official_Timesheet_{pay_period_start}_to_{pay_period_end}.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    key="admin_dl_ts"
-                )
-            with dcol2:
-                st.download_button(
-                    "📥 Download Additional Hours Report (.xlsx)",
-                    data=build_additional_bytes(picked, pay_period_start, pay_period_end, _pj),
-                    file_name=f"{_safe}_Additional_Hours_{pay_period_start}_to_{pay_period_end}.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    key="admin_dl_add"
-                )
+            if export_ready(person_df):
+                _pj = person_df.to_json(orient="records", date_format="iso")
+                _safe = picked.replace(" ", "_")
+                dcol1, dcol2 = st.columns(2)
+                with dcol1:
+                    st.download_button(
+                        "📥 Download This Instructor's Timesheet (.xlsx)",
+                        data=build_timesheet_bytes(picked, pay_period_start, pay_period_end,
+                                                   _pj, TODAY.strftime("%m/%d/%Y")),
+                        file_name=f"{_safe}_Official_Timesheet_{pay_period_start}_to_{pay_period_end}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        key="admin_dl_ts"
+                    )
+                with dcol2:
+                    st.download_button(
+                        "📥 Download Additional Hours Report (.xlsx)",
+                        data=build_additional_bytes(picked, pay_period_start, pay_period_end, _pj),
+                        file_name=f"{_safe}_Additional_Hours_{pay_period_start}_to_{pay_period_end}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        key="admin_dl_add"
+                    )
         with st.expander("📋 View Full Team Log for This Period"):
             cols_to_show = [c for c in ['Date','Instructor Name','Activity','Code','Hours','Minutes'] if c in period_all.columns]
             st.dataframe(period_all[cols_to_show].sort_values(["Instructor Name","Date"]), use_container_width=True, hide_index=True)
