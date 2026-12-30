@@ -463,7 +463,7 @@ def _read_timesheets(strict=False):
         if "Hours" in df.columns:
             df["Hours"] = pd.to_numeric(df["Hours"], errors="coerce").fillna(0.0)
         if "Minutes" in df.columns:
-            df["Minutes"] = pd.to_numeric(df["Minutes"], errors="coerce").fillna(0).astype(int)
+            df["Minutes"] = pd.to_numeric(df["Minutes"], errors="coerce").fillna(0)
         return df
     except Exception as e:
         if strict:
@@ -534,10 +534,88 @@ def _span(start, end):
     return a, b
 
 
+def _duration_matches(elapsed, minutes, hours):
+    """Accept decimal hours rounded to the nearest hundredth."""
+    try:
+        return (elapsed > 0 and float(minutes) == elapsed and
+                abs(float(hours) - elapsed / 60) <= 0.005001)
+    except (ValueError, TypeError):
+        return False
+
+
+def integrity_report(frame):
+    """Inspect active shifts only. Do not change time or infer paid hours."""
+    records, intervals = [], {}
+    for _, row in frame.iterrows():
+        name = str(row.get("Instructor Name", "")).strip()
+        day = str(row.get("ParsedDate", row.get("Date", "")))
+        start, end = row.get("Time In", ""), row.get("Time Out", "")
+        minutes, hours = row.get("Minutes"), row.get("Hours")
+        issues, elapsed = [], None
+        if row.get("_repeat_copy", False):
+            issues.append("Identical copies counted once")
+        try:
+            a, b = _span(start, end)
+        except ValueError:
+            issues.append("Invalid clock times")
+        else:
+            elapsed = b - a
+            if not _duration_matches(elapsed, minutes, hours):
+                issues.append("Check clock times, minutes and hours")
+            key = (" ".join(name.casefold().split()), day)
+            intervals.setdefault(key, []).append((a, b, len(records)))
+        records.append({"Employee": name, "Date": day, "Code": str(row.get("Code", "")),
+                        "In": str(start), "Out": str(end), "Clock minutes": elapsed,
+                        "Recorded minutes": minutes, "Recorded hours": hours, "Review": issues})
+    for group in intervals.values():
+        group.sort()
+        for pos, (a, b, idx) in enumerate(group):
+            for j in range(pos + 1, len(group)):
+                c, d, other = group[j]
+                if c >= b:
+                    break
+                reason = "Duplicate shift" if (a, b) == (c, d) else "Overlapping shifts"
+                for k in (idx, other):
+                    if reason not in records[k]["Review"]:
+                        records[k]["Review"].append(reason)
+    flagged = [r for r in records if r["Review"]]
+    for item in flagged:
+        item["Review"] = "; ".join(item["Review"])
+    return pd.DataFrame(sorted(flagged, key=lambda r: (r["Date"], r["Employee"])))
+
+
+def show_integrity(period, history, start, end):
+    st.markdown("### Timesheet Integrity Report")
+    all_dates = st.checkbox("Review all available work dates", key="integrity_all_dates")
+    frame = history if all_dates else period
+    scope = "all available dates" if all_dates else f"{start} to {end}"
+    st.caption(f"All staff • {scope} • Active entries with valid work dates. No records are changed.")
+    if frame.empty:
+        st.info("No shifts in this period.")
+        return
+    report = integrity_report(frame)
+    if report.empty:
+        st.success(f"No time conflicts found in {len(frame)} entries.")
+        return
+    st.warning(f"{len(report)} of {len(frame)} entries need review. Confirm flagged times before payroll.")
+    st.dataframe(report, use_container_width=True, hide_index=True)
+    # Neutralize spreadsheet formula prefixes in exported text.
+    safe = report.copy()
+    for col in safe.select_dtypes(exclude="number"):
+        safe[col] = safe[col].map(lambda v: "'" + v if isinstance(v, str)
+                                  and v.lstrip().startswith(("=", "+", "-", "@")) else v)
+    st.download_button("Download flagged entries (CSV)",
+                       data=safe.to_csv(index=False).encode("utf-8-sig"),
+                       file_name="WOC_integrity_" + ("all" if all_dates else f"{start}_{end}") + ".csv",
+                       mime="text/csv", key="integrity_csv")
+
+
 def export_ready(frame):
     """Called for both staff and admin before either workbook is built."""
-    if "_repeat_copy" in frame and frame["_repeat_copy"].any():
-        st.warning("Identical timestamped copies were counted once. Confirm the entries before payroll.")
+    report = integrity_report(frame)
+    if not report.empty:
+        st.warning("Review these entries before payroll. Recorded hours have not been changed.")
+        st.dataframe(report, use_container_width=True, hide_index=True)
     for day, block in frame.groupby("ParsedDate"):
         try:
             spans = sorted(_span(a, b) for a, b in zip(block["Time In"], block["Time Out"]))
@@ -564,6 +642,9 @@ def _guarded_log(data):
     target = marker.group(2).strip() if marker else None
     delete = marker and marker.group(1) == "DELETES"
     span = None if delete else _span(data["entry.1148008178"], data["entry.1036423098"])
+    if span and not _duration_matches(span[1] - span[0], data["entry.2039394575"],
+                                      data["entry.1380701779"]):
+        return False, "Time totals do not match the clock times. Review and resubmit."
     lock, pending = _write_gate()
     # Serialize only the reservation, not network calls for unrelated users.
     with lock:
@@ -2678,6 +2759,7 @@ if is_admin and not all_instructors_df.empty:
         (all_instructors_df["ParsedDate"] >= pay_period_start) &
         (all_instructors_df["ParsedDate"] <= pay_period_end)
     ].copy()
+    show_integrity(period_all, all_instructors_df, pay_period_start, pay_period_end)
     if not period_all.empty and "Instructor Name" in period_all.columns:
         st.markdown("### 👥 Team Hours — Current Period")
         registered_names = {
